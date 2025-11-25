@@ -98,9 +98,9 @@ LAMBDA_GB_SECONDS_TO_HOURS = 1 / 3600  # Convert GB-seconds to GB-hours
 # AWS CUR provides line_item_normalized_usage_amount which handles this
 
 # Compute services eligible for CSP
-COMPUTE_SERVICES = ["AmazonEC2", "AmazonECS", "AWSLambda"]
+COMPUTE_SERVICES = ["AmazonEC2", "AmazonECS", "AWSLambda", "AmazonEKS"]
 
 # Optimization configuration
 HAIRCUT_FACTOR = 0.70  # Default haircut: 30% reduction for safety margin
 MIN_UTILIZATION_THRESHOLD = 90.0  # Minimum utilization % to maintain
-COMMITMENT_INCREMENT = 0.10  # Increment for commitment search ($/hour)
+COMMITMENT_INCREMENT = 0.001  # Increment for commitment search ($/hour)

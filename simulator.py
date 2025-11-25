@@ -74,19 +74,48 @@ def create_instruments_from_df(commitments_df: pl.DataFrame) -> List[Instrument]
     instruments = []
 
     for row in commitments_df.iter_rows(named=True):
+        inst_type = row["commitment_type"]
+        instance_type = row.get("instance_type")
+        instance_family = None  # default
+
+        # Standard RI → exact instance_type match, family NOT used
+        if inst_type == "Standard RI":
+            pass  # instance_type is used as-is, no family
+
+        # Convertible RI → matches by family
+        elif inst_type == "Convertible RI":
+            if instance_type:
+                instance_family = instance_type.split(".")[0]
+
+        # EC2 Savings Plan → MUST have family, not full instance_type
+        elif inst_type == "EC2 SP":
+            if instance_type:
+                instance_family = instance_type.split(".")[0]
+            else:
+                raise ValueError("EC2 SP requires instance_type to derive family")
+
+            # EC2SP shouldn't use exact instance_type
+            instance_type = None
+
+        # Compute Savings Plan → matches ANY compute, no type/family
+        elif inst_type == "Compute SP":
+            instance_type = None
+            instance_family = None
+
         instrument = Instrument(
             arn=row["arn"],
-            commitment_type=row["commitment_type"],
+            commitment_type=inst_type,
             start_date=row["start_date"],
             end_date=row["end_date"],
             term_years=row["term_years"],
             payment_option=row["payment_option"],
             region=row.get("region"),
-            instance_type=row.get("instance_type"),
-            instance_family=row.get("instance_type_family"),  # For EC2SP
+            instance_type=instance_type,
+            instance_family=instance_family,
             instances_count=row.get("instances_count"),
             hourly_commitment=row.get("hourly_commitment"),
         )
+
         instruments.append(instrument)
 
     return instruments
@@ -122,52 +151,48 @@ def check_eligibility(
     Returns:
         Tuple of (is_eligible: bool, reason: str)
     """
-    # Standard RI eligibility
+    product_region = str(line_item.get("product_region_code") or "").lower()
+    inst_region = str(instrument.region or "").lower()
+
+    li_instance = line_item.get("product_instance_type") or ""
+    li_family = li_instance.split(".")[0].lower() if "." in li_instance else ""
+
+    # --- Standard RI ---
     if instrument.commitment_type == "Standard RI":
-        # Must match: region, instance type exactly
-        if instrument.region and line_item.get("product_region_code") != instrument.region:
+        if inst_region and product_region != inst_region:
             return False, "region_mismatch"
-        if instrument.instance_type and line_item.get("product_instance_type") != instrument.instance_type:
+        if instrument.instance_type and li_instance != instrument.instance_type:
             return False, "instance_type_mismatch"
         return True, "eligible"
 
-    # Convertible RI eligibility
+    # --- Convertible RI ---
     elif instrument.commitment_type == "Convertible RI":
-        # Must match: region, instance family (more flexible than SRI)
-        if instrument.region and line_item.get("product_region_code") != instrument.region:
+        if inst_region and product_region != inst_region:
             return False, "region_mismatch"
-        # For CRI, we match on instance family
-        line_item_instance = line_item.get("product_instance_type", "")
-        if line_item_instance and instrument.instance_type:
-            line_family = line_item_instance.split(".")[0] if "." in line_item_instance else ""
-            inst_family = instrument.instance_type.split(".")[0] if "." in instrument.instance_type else ""
-            if line_family != inst_family:
-                return False, "instance_family_mismatch"
+        if instrument.instance_family and li_family != instrument.instance_family:
+            return False, "instance_family_mismatch"
         return True, "eligible"
 
-    # EC2 SP eligibility
+    # --- EC2 Savings Plan ---
     elif instrument.commitment_type == "EC2 SP":
-        # Must match: region, instance family
-        # EC2 SP is region-specific but family-flexible
-        if instrument.region and line_item.get("product_region_code") != instrument.region:
+        if inst_region and product_region != inst_region:
             return False, "region_mismatch"
-        if instrument.instance_family:
-            line_item_instance = line_item.get("product_instance_type", "")
-            line_family = line_item_instance.split(".")[0] if "." in line_item_instance else ""
-            if line_family != instrument.instance_family:
-                return False, "instance_family_mismatch"
-        # EC2 SP only covers EC2
+        if instrument.instance_family and li_family != instrument.instance_family:
+            return False, "instance_family_mismatch"
         if line_item.get("line_item_product_code") != "AmazonEC2":
             return False, "not_ec2"
         return True, "eligible"
 
-    # Compute SP eligibility
+    # --- Compute Savings Plan ---
     elif instrument.commitment_type == "Compute SP":
-        # Matches: EC2, Fargate, Lambda (region-flexible, family-flexible)
-        product_code = line_item.get("line_item_product_code")
-        if product_code not in ["AmazonEC2", "AmazonECS", "AWSLambda"]:
-            return False, "not_compute"
-        return True, "eligible"
+        usage_type = line_item.get("line_item_usage_type") or ""
+        if usage_type.startswith("Lambda"):
+            return True, "eligible"
+        if "Fargate" in usage_type:
+            return True, "eligible"
+        if line_item.get("line_item_product_code") == "AmazonEC2":
+            return True, "eligible"
+        return False, "not_compute"
 
     return False, "unknown_instrument_type"
 
@@ -191,7 +216,6 @@ def get_rate_for_instrument(
     term_str = f"{int(instrument.term_years)}yr"
     payment_str = instrument.payment_option.lower().replace(" ", "_")
 
-    # Map commitment types to rate column prefixes
     type_map = {
         "standardri": "sri",
         "convertibleri": "cri",
@@ -201,17 +225,17 @@ def get_rate_for_instrument(
 
     prefix = type_map.get(commitment_type)
     if not prefix:
-        # Fallback to on-demand rate
-        return line_item.get("od_hourly_rate", 0.0)
+        raise KeyError(f"Unknown instrument type: {instrument.commitment_type}")
 
-    # Construct rate column name
-    rate_col = f"{prefix}_{term_str}_{payment_str}_"
-    if "ri" in prefix:
-        rate_col += "hourly_rate"
+    if prefix in ["sri", "cri"]:
+        rate_col = f"{prefix}_{term_str}_{payment_str}_hourly_rate"
     else:
-        rate_col += "rate"
+        rate_col = f"{prefix}_{term_str}_{payment_str}_rate"
 
-    return line_item.get(rate_col, line_item.get("od_hourly_rate", 0.0))
+    if rate_col not in line_item:
+        raise KeyError(f"Missing pricing column: {rate_col}")
+
+    return line_item[rate_col]
 
 
 def simulate_hour_block(
@@ -233,10 +257,9 @@ def simulate_hour_block(
     if usage_df.height == 0:
         return usage_df
 
-    # Convert to list of dicts for easier row-by-row processing
     line_items = usage_df.to_dicts()
 
-    # Initialize tracking columns for each instrument
+    # Initialize tracking columns
     arn_columns = {}
     for inst in instruments:
         arn = inst.arn
@@ -253,11 +276,23 @@ def simulate_hour_block(
         arn_columns[f"{arn}_commit_usd_remaining"] = []
         arn_columns[f"{arn}_cost_effective"] = []
 
-    # Global leftover columns
     on_demand_usage_qty_used = []
     on_demand_cost = []
     cost_final = []
     savings_vs_baseline_cost = []
+
+    # 🔹 FIX: one instrument_state per HOUR, not per line
+    instrument_state = {}
+    for inst in instruments:
+        if inst.is_ri():
+            capacity = inst.instances_count or 0.0
+        else:
+            capacity = 0.0  # SP capacity will still be derived per line from commit/rate
+
+        instrument_state[inst.arn] = {
+            "capacity_remaining": capacity,
+            "commit_remaining": inst.hourly_commitment or 0.0,
+        }
 
     # Process each line item through the waterfall
     for line_item in line_items:
@@ -265,33 +300,15 @@ def simulate_hour_block(
         baseline_cost = line_item["cost_baseline"]
         accumulated_cost = 0.0
 
-        # Initialize commitment remaining for this line item
-        instrument_state = {}
-        for inst in instruments:
-            if inst.is_ri():
-                # RI: capacity is based on instance count and normalization
-                capacity = inst.instances_count or 0.0
-            else:
-                # SP: capacity derived from commitment / rate
-                capacity = 0.0  # Will be calculated per line item
-
-            instrument_state[inst.arn] = {
-                "capacity_remaining": capacity,
-                "commit_remaining": inst.hourly_commitment or 0.0,
-            }
-
-        # Apply each instrument in order
         for inst in instruments:
             arn = inst.arn
             rate = get_rate_for_instrument(line_item, inst)
             od_rate = line_item.get("od_hourly_rate", 0.0)
             discount_pct = ((od_rate - rate) / od_rate * 100) if od_rate > 0 else 0.0
 
-            # Check eligibility
             eligible, reason = check_eligibility(line_item, inst)
 
             if not eligible:
-                # Not eligible - fill with zeros
                 arn_columns[f"{arn}_rate"].append(0.0)
                 arn_columns[f"{arn}_rate_discount_pct"].append(0.0)
                 arn_columns[f"{arn}_usage_qty_start"].append(0.0)
@@ -306,33 +323,26 @@ def simulate_hour_block(
                 arn_columns[f"{arn}_cost_effective"].append(0.0)
                 continue
 
-            # Calculate capacity for this line item
-            if inst.is_sp():
-                # SP: capacity = commit / rate
-                capacity_start = instrument_state[arn]["commit_remaining"] / rate if rate > 0 else 0.0
-            else:
-                # RI: capacity is fixed
-                capacity_start = instrument_state[arn]["capacity_remaining"]
-
+            # 🔹 use shared instrument_state (not reinitialized per line)
             commit_start = instrument_state[arn]["commit_remaining"]
 
-            # Calculate usage
+            if inst.is_sp():
+                capacity_start = commit_start / rate if rate > 0 else 0.0
+            else:
+                capacity_start = instrument_state[arn]["capacity_remaining"]
+
             usage_start = usage_remaining
             usage_used = min(usage_start, capacity_start)
             usage_remaining_after = usage_start - usage_used
 
-            # Calculate capacity
             capacity_used = usage_used
             capacity_remaining_after = capacity_start - capacity_used
 
-            # Calculate commitment USD
             commit_used = capacity_used * rate
             commit_remaining_after = commit_start - commit_used
 
-            # Calculate cost
             cost_effective = commit_used
 
-            # Record values
             arn_columns[f"{arn}_rate"].append(rate)
             arn_columns[f"{arn}_rate_discount_pct"].append(discount_pct)
             arn_columns[f"{arn}_usage_qty_start"].append(usage_start)
@@ -346,13 +356,12 @@ def simulate_hour_block(
             arn_columns[f"{arn}_commit_usd_remaining"].append(commit_remaining_after)
             arn_columns[f"{arn}_cost_effective"].append(cost_effective)
 
-            # Update state for next instrument
+            # 🔹 update shared state across this hour
             usage_remaining = usage_remaining_after
             instrument_state[arn]["capacity_remaining"] = capacity_remaining_after
             instrument_state[arn]["commit_remaining"] = commit_remaining_after
             accumulated_cost += cost_effective
 
-        # On-demand section
         on_demand_usage = usage_remaining
         on_demand_rate = line_item.get("od_hourly_rate", 0.0)
         on_demand_cost_value = on_demand_usage * on_demand_rate
@@ -360,24 +369,19 @@ def simulate_hour_block(
         on_demand_usage_qty_used.append(on_demand_usage)
         on_demand_cost.append(on_demand_cost_value)
 
-        # Final cost and savings
         final_cost = accumulated_cost + on_demand_cost_value
         savings = baseline_cost - final_cost
 
         cost_final.append(final_cost)
         savings_vs_baseline_cost.append(savings)
 
-    # Build result DataFrame
     result_dict = {**arn_columns}
     result_dict["on_demand_usage_qty_used"] = on_demand_usage_qty_used
     result_dict["on_demand_cost"] = on_demand_cost
     result_dict["cost_final"] = cost_final
     result_dict["savings_vs_baseline_cost"] = savings_vs_baseline_cost
 
-    # Convert to Polars DataFrame
     result_df = pl.DataFrame(result_dict)
-
-    # Combine with original usage_df
     final_df = pl.concat([usage_df, result_df], how="horizontal")
 
     return final_df
@@ -399,57 +403,44 @@ def simulate_full_period(
         - DataFrame with simulation results
         - Dictionary of aggregate metrics (total_savings, total_cost, utilization, etc.)
     """
-    # Sort instruments
     sorted_instruments = sort_instruments(instruments)
 
-    # Group by billing hour
-    usage_df = usage_df.with_columns(
+    df = usage_df.with_columns(
         pl.col("line_item_usage_start_date").alias("billing_hour")
     )
 
-    # Process each hour block
     hour_blocks = []
-    for billing_hour in usage_df["billing_hour"].unique().sort():
-        hour_usage = usage_df.filter(pl.col("billing_hour") == billing_hour)
-        hour_result = simulate_hour_block(hour_usage, sorted_instruments, billing_hour)
-        hour_blocks.append(hour_result)
+    for hour in df["billing_hour"].unique().sort():
+        block = df.filter(pl.col("billing_hour") == hour)
+        hour_blocks.append(simulate_hour_block(block, sorted_instruments, hour))
 
-    # Combine all hours
-    if hour_blocks:
-        result_df = pl.concat(hour_blocks, how="vertical")
-    else:
-        result_df = usage_df
+    result_df = pl.concat(hour_blocks, how="vertical") if hour_blocks else df
 
-    # Calculate aggregate metrics
-    total_baseline_cost = usage_df["cost_baseline"].sum()
-    total_final_cost = result_df["cost_final"].sum() if "cost_final" in result_df.columns else 0.0
-    total_savings = result_df["savings_vs_baseline_cost"].sum() if "savings_vs_baseline_cost" in result_df.columns else 0.0
+    total_baseline_cost = result_df["cost_baseline"].sum()
+    total_final_cost = result_df["cost_final"].sum()
+    total_savings = result_df["savings_vs_baseline_cost"].sum()
 
-    # Calculate utilization for each instrument
     utilization = {}
+    hours = df["billing_hour"].n_unique()
+
     for inst in sorted_instruments:
         arn = inst.arn
-        commit_col = f"{arn}_commit_usd_start"
         used_col = f"{arn}_commit_usd_used"
 
-        if commit_col in result_df.columns and used_col in result_df.columns:
-            total_commit = result_df[commit_col].sum()
+        if used_col in result_df.columns:
             total_used = result_df[used_col].sum()
+            total_commit = inst.hourly_commitment * hours
             util_pct = (total_used / total_commit * 100) if total_commit > 0 else 0.0
             utilization[arn] = util_pct
 
-    # Overall utilization (across all new instruments)
-    # For optimization, we focus on the newest instrument (last in list)
-    overall_utilization = 0.0
-    if sorted_instruments:
-        newest_arn = sorted_instruments[-1].arn
-        overall_utilization = utilization.get(newest_arn, 0.0)
+    newest_arn = sorted_instruments[-1].arn if sorted_instruments else None
+    overall_utilization = utilization.get(newest_arn, 0.0)
 
     metrics = {
         "total_baseline_cost": total_baseline_cost,
         "total_final_cost": total_final_cost,
         "total_savings": total_savings,
-        "savings_pct": (total_savings / total_baseline_cost * 100) if total_baseline_cost > 0 else 0.0,
+        "savings_pct": (total_savings / total_baseline_cost * 100) if total_baseline_cost else 0.0,
         "utilization": overall_utilization,
         "instrument_utilization": utilization,
     }

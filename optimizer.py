@@ -37,9 +37,9 @@ class OptimizationResult:
     def __repr__(self):
         return (
             f"OptimizationResult(\n"
-            f"  commitment=${self.optimal_commitment:.2f}/hr,\n"
-            f"  savings=${self.total_savings:.2f},\n"
-            f"  utilization={self.utilization:.2f}%,\n"
+            f"  commitment=${self.optimal_commitment:.4f}/hr,\n"
+            f"  savings=${self.total_savings:.4f},\n"
+            f"  utilization={self.utilization:.4f}%,\n"
             f"  iterations={self.iterations}\n"
             f")"
         )
@@ -50,7 +50,7 @@ def optimize_commitment(
     active_instruments: List[Instrument],
     candidate_instrument_template: Instrument,
     min_utilization: float = 90.0,
-    commitment_increment: float = 0.1,
+    commitment_increment: float = 0.008,
     max_iterations: int = 10000,
 ) -> OptimizationResult:
     """
@@ -116,24 +116,24 @@ def optimize_commitment(
         current_utilization = metrics["utilization"]
 
         print(f"Iteration {iteration}: "
-              f"Commitment=${current_commitment:.2f}/hr, "
-              f"Savings=${current_savings:.2f}, "
-              f"Utilization={current_utilization:.2f}%")
+              f"Commitment=${current_commitment:.4f}/hr, "
+              f"Savings=${current_savings:.4f}, "
+              f"Utilization={current_utilization:.4f}%")
 
         # Check stopping criteria
 
         # Criterion 1: Savings plateau (no improvement)
         if current_savings <= previous_savings:
             print(f"\n[STOP] Savings plateau detected:")
-            print(f"  Current savings: ${current_savings:.2f}")
-            print(f"  Previous savings: ${previous_savings:.2f}")
+            print(f"  Current savings: ${current_savings:.4f}")
+            print(f"  Previous savings: ${previous_savings:.4f}")
             print(f"  No improvement - stopping optimization.")
             break
 
         # Criterion 2: Utilization below threshold
         if current_utilization < min_utilization:
             print(f"\n[STOP] Utilization below threshold:")
-            print(f"  Current utilization: {current_utilization:.2f}%")
+            print(f"  Current utilization: {current_utilization:.4f}%")
             print(f"  Threshold: {min_utilization}%")
             print(f"  Stopping optimization.")
             break
@@ -149,25 +149,15 @@ def optimize_commitment(
         current_commitment += commitment_increment
 
     # If we never found a valid result, return zero commitment
-    if best_commitment == 0.0:
-        print(f"\n[WARNING] No valid commitment found. Returning zero commitment.")
-        baseline_cost = usage_df["cost_baseline"].sum() if "cost_baseline" in usage_df.columns else 0.0
-        return OptimizationResult(
-            optimal_commitment=0.0,
-            total_savings=0.0,
-            total_cost=baseline_cost,
-            baseline_cost=baseline_cost,
-            utilization=0.0,
-            iterations=iteration,
-            result_df=usage_df,
-            metrics={"total_savings": 0.0, "total_cost": baseline_cost},
-        )
+    if best_metrics is None or best_commitment <= 0:
+        print(f"\n[WARNING] No valid positive commitment found.")
+        return None
 
     print(f"\n{'='*80}")
     print(f"Optimization complete!")
-    print(f"  Optimal commitment: ${best_commitment:.2f}/hr")
-    print(f"  Total savings: ${best_savings:.2f}")
-    print(f"  Utilization: {best_metrics['utilization']:.2f}%")
+    print(f"  Optimal commitment: ${best_commitment:.4f}/hr")
+    print(f"  Total savings: ${best_savings:.4f}")
+    print(f"  Utilization: {best_metrics['utilization']:.4f}%")
     print(f"  Iterations: {iteration}")
     print(f"{'='*80}\n")
 

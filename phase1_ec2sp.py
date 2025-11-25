@@ -9,7 +9,7 @@ This module implements the EC2SP optimization process:
 5. Return new EC2SP instrument
 """
 
-from typing import List, Tuple
+from typing import List, Tuple, Dict
 import polars as pl
 from simulator import Instrument, create_instruments_from_df
 from optimizer import optimize_commitment, create_ec2sp_instrument_template, OptimizationResult
@@ -43,34 +43,17 @@ def filter_ec2_usage(usage_df: pl.DataFrame) -> pl.DataFrame:
     Returns:
         DataFrame with only EC2 usage
     """
-    return usage_df.filter(
-        (pl.col("line_item_product_code") == "AmazonEC2") &
-        (pl.col("line_item_usage_type").str.contains("BoxUsage|DedicatedUsage"))
+    usage_patterns = (
+        pl.col("line_item_usage_type").str.contains("BoxUsage:")
+        | pl.col("line_item_usage_type").str.contains("RunInstances:")
+        | pl.col("line_item_usage_type").str.contains("InstanceUsage:")
+        | pl.col("line_item_usage_type").str.contains("DedicatedUsage")
+        | pl.col("line_item_usage_type").str.contains("Hours:")
     )
 
-
-def add_instance_family_column(usage_df: pl.DataFrame) -> pl.DataFrame:
-    """
-    Add instance family column for grouping.
-
-    Args:
-        usage_df: DataFrame with EC2 usage
-
-    Returns:
-        DataFrame with 'instance_family' column added
-    """
-    # Extract instance family from instance_type
-    def extract_family(instance_type: str | None) -> str:
-        if not instance_type:
-            return "unknown"
-        parts = instance_type.split(".")
-        return parts[0] if parts else "unknown"
-
-    return usage_df.with_columns([
-        pl.col("product_instance_type")
-        .map_elements(extract_family, return_dtype=pl.Utf8)
-        .alias("instance_family")
-    ])
+    return usage_df.filter(
+        (pl.col("line_item_product_code") == "AmazonEC2") & usage_patterns
+    )
 
 
 def build_dataset_5(
@@ -78,7 +61,7 @@ def build_dataset_5(
     active_commitments_df: pl.DataFrame,
     flat_lines_df: pl.DataFrame,
     haircut_factor: float = 0.70,
-) -> Tuple[pl.DataFrame, List[Instrument]]:
+) -> Tuple[pl.DataFrame, List[Instrument], pl.DataFrame]:
     """
     Build dataset #5 for EC2SP optimization.
 
@@ -96,7 +79,7 @@ def build_dataset_5(
         haircut_factor: Haircut factor for forecasted usage (default 0.70)
 
     Returns:
-        Tuple of (dataset DataFrame, list of active Instrument objects)
+        Tuple of (dataset DataFrame, list of active Instrument objects, flat_lines_df)
     """
     print("\n" + "="*80)
     print("Building Dataset #5 for EC2SP Optimization")
@@ -107,23 +90,18 @@ def build_dataset_5(
     ec2_usage = filter_ec2_usage(cur_df)
     print(f"  Filtered to {ec2_usage.height:,} EC2 usage line items")
 
-    # Step 2: Add instance family column
-    print("\n[2/5] Adding instance family column...")
-    ec2_usage = add_instance_family_column(ec2_usage)
-    families = ec2_usage["instance_family"].unique().to_list()
-    print(f"  Found {len(families)} unique instance families: {families[:10]}...")
 
     # Step 3: Apply haircut to forecasted usage
-    print(f"\n[3/5] Applying haircut factor: {haircut_factor} (keeping {haircut_factor*100}% of usage)...")
+    print(f"\n[2/4] Applying haircut factor: {haircut_factor} (keeping {haircut_factor*100}% of usage)...")
     ec2_usage = apply_haircut(ec2_usage, haircut_factor)
     original_cost = ec2_usage["cost_baseline"].sum()
     forecasted_cost = ec2_usage["forecasted_cost_baseline"].sum()
     print(f"  Original baseline cost: ${original_cost:,.2f}")
     print(f"  Forecasted cost (after haircut): ${forecasted_cost:,.2f}")
-    print(f"  Reduction: ${original_cost - forecasted_cost:,.2f} ({(1-haircut_factor)*100:.0f}%)")
+    # print(f"  Reduction: ${original_cost - forecasted_cost:,.2f} ({(1-haircut_factor)*100:.0f}%)")
 
     # Step 4: Create Instrument objects from active commitments
-    print("\n[4/5] Loading active RI/SP commitments...")
+    print("\n[3/4] Loading active RI/SP commitments...")
     active_instruments = create_instruments_from_df(active_commitments_df)
     print(f"  Loaded {len(active_instruments)} active instruments:")
     for inst in active_instruments[:5]:
@@ -131,12 +109,12 @@ def build_dataset_5(
     if len(active_instruments) > 5:
         print(f"    ... and {len(active_instruments) - 5} more")
 
-    # Step 5: Incorporate flat line recommendations (optional enhancement)
-    print("\n[5/5] Incorporating flat line recommendations...")
+    # Step 5: Get flat line recommendations (keep at instance-type level)
+    print(f"\n[4/4] Get flat line instances...")
     print(f"  Found {flat_lines_df.height} flat line segments")
     if flat_lines_df.height > 0:
-        print(f"  Flat lines summary:")
-        for row in flat_lines_df.head(5).iter_rows(named=True):
+        print(f"  Flat lines summary (instance-type level):")
+        for row in flat_lines_df.iter_rows(named=True):
             print(f"    - {row['region']} {row['instance_type']}: "
                   f"{row['flat_line_instances']} instances, "
                   f"{row['flat_line_pct']:.1f}% flat")
@@ -145,7 +123,7 @@ def build_dataset_5(
     print(f"Dataset #5 built successfully: {ec2_usage.height:,} line items")
     print("="*80 + "\n")
 
-    return ec2_usage, active_instruments
+    return ec2_usage, active_instruments, flat_lines_df
 
 
 def optimize_ec2sp_by_region_family(
@@ -153,18 +131,20 @@ def optimize_ec2sp_by_region_family(
     active_instruments: List[Instrument],
     region: str,
     instance_family: str,
+    instance_type: str,
     term_years: float = 1.0,
     payment_option: str = "No Upfront",
     min_utilization: float = 90.0,
 ) -> OptimizationResult:
     """
-    Optimize EC2SP commitment for a specific region and instance family.
+    Optimize EC2SP commitment for a specific region and instance type.
 
     Args:
         dataset: Dataset #5 with EC2 usage and forecasted usage
         active_instruments: List of active RI/SP instruments
         region: AWS region to optimize for
-        instance_family: EC2 instance family to optimize for
+        instance_family: EC2 instance family for EC2SP creation
+        instance_type: Specific EC2 instance type to filter for
         term_years: Term length (1.0 or 3.0)
         payment_option: Payment option
         min_utilization: Minimum utilization threshold
@@ -173,21 +153,21 @@ def optimize_ec2sp_by_region_family(
         OptimizationResult with optimal commitment
     """
     print(f"\n{'='*80}")
-    print(f"Optimizing EC2SP for: {region} / {instance_family}")
+    print(f"Optimizing EC2SP for: {region} / {instance_type} (Family: {instance_family})")
     print(f"  Term: {term_years} year(s)")
     print(f"  Payment: {payment_option}")
     print(f"{'='*80}")
 
-    # Filter dataset to specific region and family
+    # Filter dataset to specific region and instance type
     filtered = dataset.filter(
         (pl.col("product_region_code") == region) &
-        (pl.col("instance_family") == instance_family)
+        (pl.col("product_instance_type") == instance_type)
     )
 
-    print(f"\nFiltered to {filtered.height:,} line items for this combination")
+    print(f"\nFiltered to {filtered.height:,} line items for {instance_type}")
 
     if filtered.height == 0:
-        print("[WARNING] No usage found for this region/family combination. Skipping.")
+        print(f"[WARNING] No usage found for {region} / {instance_type}. Skipping.")
         return None
 
     # Create EC2SP instrument template
@@ -223,7 +203,7 @@ def run_phase1_ec2sp_optimization(
     min_utilization: float = 90.0,
     term_years: float = 1.0,
     payment_option: str = "No Upfront",
-) -> Tuple[List[Instrument], OptimizationResult]:
+) -> Tuple[List[Instrument], Dict[str, OptimizationResult]]:
     """
     Run complete Phase 1 EC2SP optimization.
 
@@ -237,96 +217,107 @@ def run_phase1_ec2sp_optimization(
         payment_option: Payment option (default "No Upfront")
 
     Returns:
-        Tuple of (new EC2SP instruments list, optimization result)
+        Tuple of (new EC2SP instruments list, dict mapping ARN to OptimizationResult)
     """
     print("\n" + "#"*80)
     print("# PHASE 1: EC2 SAVINGS PLAN (EC2SP) OPTIMIZATION")
     print("#"*80 + "\n")
 
     # Build dataset #5
-    dataset, active_instruments = build_dataset_5(
+    dataset, active_instruments, flat_lines_df = build_dataset_5(
         cur_df,
         active_commitments_df,
         flat_lines_df,
         haircut_factor,
     )
 
-    # Get unique region/family combinations
-    combinations = (
-        dataset
-        .select(["product_region_code", "instance_family"])
-        .unique()
-        .sort(["product_region_code", "instance_family"])
-    )
+    # Check if we have any flat lines to optimize
+    if flat_lines_df.height == 0:
+        print("\n[WARNING] No flat line usage found. No EC2SP recommendations will be generated.")
+        return [], {}
 
-    print(f"\nFound {combinations.height} unique region/family combinations to optimize")
-    print(f"Combinations preview:")
-    for row in combinations.head(10).iter_rows(named=True):
-        print(f"  - {row['product_region_code']} / {row['instance_family']}")
+    print(f"\nProcessing {flat_lines_df.height} flat line findings...")
 
-    # For now, optimize the top combination by usage volume
-    # (In production, you might optimize all combinations or let user choose)
-    top_combination = (
-        dataset
-        .group_by(["product_region_code", "instance_family"])
-        .agg([
-            pl.col("cost_baseline").sum().alias("total_cost"),
-            pl.col("usage_baseline").sum().alias("total_usage"),
-        ])
-        .sort("total_cost", descending=True)
-        .head(1)
-    )
-
-    if top_combination.height == 0:
-        print("\n[ERROR] No valid combinations found for optimization")
-        return [], None
-
-    top_region = top_combination["product_region_code"][0]
-    top_family = top_combination["instance_family"][0]
-    top_cost = top_combination["total_cost"][0]
+    # Optimize each flat line finding separately
+    all_new_instruments = []
+    results_by_arn = {}  # Map ARN -> OptimizationResult
 
     print(f"\n{'='*80}")
-    print(f"Optimizing top combination by cost:")
-    print(f"  Region: {top_region}")
-    print(f"  Family: {top_family}")
-    print(f"  Total baseline cost: ${top_cost:,.2f}")
-    print(f"{'='*80}")
+    print(f"Optimizing each flat line finding separately")
+    print(f"{'='*80}\n")
 
-    # Run optimization for top combination
-    result = optimize_ec2sp_by_region_family(
-        dataset=dataset,
-        active_instruments=active_instruments,
-        region=top_region,
-        instance_family=top_family,
-        term_years=term_years,
-        payment_option=payment_option,
-        min_utilization=min_utilization,
-    )
+    for flat_line_row in flat_lines_df.iter_rows(named=True):
+        region = flat_line_row['region']
+        instance_type = flat_line_row['instance_type']
+        flat_instances = flat_line_row['flat_line_instances']
+        flat_pct = flat_line_row['flat_line_pct']
 
-    if result and result.optimal_commitment > 0:
-        # Create the new EC2SP instrument
-        new_ec2sp = create_ec2sp_instrument_template(
-            region=top_region,
-            instance_family=top_family,
+        # Extract instance family from instance type (e.g., "t3.micro" -> "t3")
+        instance_family = instance_type.split('.')[0] if '.' in instance_type else instance_type
+
+        print(f"\n{'='*80}")
+        print(f"Processing flat line: {region} / {instance_type}")
+        print(f"  Flat line: {flat_instances} instances%")
+        print(f"  Instance family: {instance_family}")
+        print(f"{'='*80}")
+
+        # Run optimization for this specific instance type
+        result = optimize_ec2sp_by_region_family(
+            dataset=dataset,
+            active_instruments=active_instruments,
+            region=region,
+            instance_family=instance_family,
+            instance_type=instance_type,
             term_years=term_years,
             payment_option=payment_option,
+            min_utilization=min_utilization,
         )
-        new_ec2sp.hourly_commitment = result.optimal_commitment
 
-        print("\n" + "#"*80)
-        print("# PHASE 1 COMPLETE")
-        print(f"# New EC2SP Recommendation:")
-        print(f"#   Region: {top_region}")
-        print(f"#   Instance Family: {top_family}")
-        print(f"#   Commitment: ${result.optimal_commitment:.2f}/hr")
-        print(f"#   Annual Savings: ${result.total_savings * 8760:.2f}")
-        print(f"#   Utilization: {result.utilization:.2f}%")
-        print("#"*80 + "\n")
+        if result and result.optimal_commitment > 0:
+            # Create the new EC2SP instrument 
+            new_ec2sp = create_ec2sp_instrument_template(
+                region=region,
+                instance_family=instance_family,
+                term_years=term_years,
+                payment_option=payment_option,
+            )
+            new_ec2sp.hourly_commitment = result.optimal_commitment
 
-        return [new_ec2sp], result
+            # Make ARN unique by including the instance type that triggered it
+            # This prevents ARN collisions when multiple instance types in the same family have flat lines
+            payment_str = payment_option.replace(' ', '_').lower()
+            new_ec2sp.arn = f"new_ec2sp:{region}:{instance_family}:{instance_type}:{term_years}yr:{payment_str}"
+
+            # Store metadata about which instance type triggered this
+            new_ec2sp.metadata = {
+                'triggered_by_instance_type': instance_type,
+                'flat_line_instances': flat_instances,
+                'flat_line_pct': flat_pct,
+            }
+
+            all_new_instruments.append(new_ec2sp)
+            results_by_arn[new_ec2sp.arn] = result
+
+            print(f"\n[SUCCESS] EC2SP Recommendation:")
+            print(f"  ARN: {new_ec2sp.arn}")
+            print(f"  Region: {region}")
+            print(f"  Instance Family: {instance_family}")
+            print(f"  Triggered by: {instance_type}")
+            print(f"  Commitment: ${result.optimal_commitment:.2f}/hr")
+            print(f"  Annualized Savings: ${result.total_savings:,.2f}")
+            print(f"  Utilization: {result.utilization:.2f}%")
+        else:
+            print(f"\n[NO RECOMMENDATION] No valid commitment found for {region} / {instance_type}")
+
+    print("\n" + "#"*80)
+    print("# PHASE 1 COMPLETE")
+    if all_new_instruments:
+        print(f"# Total EC2SP Recommendations: {len(all_new_instruments)}")
+        for inst in all_new_instruments:
+            triggered_by = inst.metadata.get('triggered_by_instance_type', 'unknown') if hasattr(inst, 'metadata') else 'unknown'
+            print(f"#   - {inst.region} / {inst.instance_family} (triggered by {triggered_by}): ${inst.hourly_commitment:.2f}/hr")
     else:
-        print("\n" + "#"*80)
-        print("# PHASE 1 COMPLETE")
-        print("# No optimal EC2SP commitment found")
-        print("#"*80 + "\n")
-        return [], None
+        print("# No optimal EC2SP commitments found")
+    print("#"*80 + "\n")
+
+    return all_new_instruments, results_by_arn

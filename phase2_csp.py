@@ -13,13 +13,13 @@ This module implements the CSP optimization process:
 from typing import Any, Dict, List, Tuple
 import polars as pl
 from simulator import Instrument, create_instruments_from_df, simulate_full_period
-from optimizer import optimize_commitment, create_csp_instrument_template, OptimizationResult
+from optimizer import optimize_commitment, create_csp_instrument_template
 from normalizer import add_normalized_compute_units
 
 
 def filter_compute_usage(usage_df: pl.DataFrame) -> pl.DataFrame:
     """
-    Filter to compute services eligible for CSP (EC2, Fargate, Lambda).
+    Filter to compute services eligible for CSP (EC2, EKS, EKS, Lambda).
 
     Args:
         usage_df: DataFrame with all usage data
@@ -28,7 +28,7 @@ def filter_compute_usage(usage_df: pl.DataFrame) -> pl.DataFrame:
         DataFrame with only compute usage
     """
     return usage_df.filter(
-        pl.col("line_item_product_code").is_in(["AmazonEC2", "AmazonECS", "AWSLambda"])
+        pl.col("line_item_product_code").is_in(["AmazonEC2", "AmazonECS", "AmazonEKS", "AWSLambda"])
     )
 
 
@@ -60,7 +60,7 @@ def build_dataset_6(
     Build dataset #6 for CSP optimization.
 
     Includes:
-    - Compute usage from CUR (EC2, Fargate, Lambda)
+    - Compute usage from CUR (EC2, EKS, ECS, Lambda)
     - L12M historical usage
     - Normalized compute units
     - Forecasted usage (with haircut)

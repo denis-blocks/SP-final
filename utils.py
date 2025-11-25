@@ -104,33 +104,56 @@ def add_rates_to_cur(
     
     # Add CSP rates
     if not csp_df.is_empty():
-        for lease, payment in [("1year", "No Upfront"), ("1year", "Partial Upfront"), ("1year", "All Upfront"),
-                                ("3year", "No Upfront"), ("3year", "Partial Upfront"), ("3year", "All Upfront")]:
-            col_name = f"csp_{lease[0]}yr_{payment.lower().replace(' ', '_')}_rate"
-            rate = csp_df.filter(
-                (pl.col("LeaseContractLength") == lease) &
-                pl.col("Description").str.contains(payment)
+        for years, payment in [
+            ("1", "No Upfront"), ("1", "Partial Upfront"), ("1", "All Upfront"),
+            ("3", "No Upfront"), ("3", "Partial Upfront"), ("3", "All Upfront"),
+        ]:
+            col_name = f"csp_{years}yr_{payment.lower().replace(' ', '_')}_rate"
+
+            rate = ec2sp_df.filter(
+                (pl.col("LeaseContractLength") == years) &
+                (pl.col("PurchaseOption") == payment) &
+                (pl.col("Granularity") == "hourly")
             ).select([
                 "composite_key",
                 pl.col("DiscountedRate").cast(pl.Float64).alias(col_name)
             ])
+
             if not rate.is_empty():
                 result = result.join(rate, on="composite_key", how="left")
     
+
+    """
+    "SKU", "RateCode", "Unit", "EffectiveDate", "DiscountedRate", "Currency", "DiscountedSKU", 
+    "DiscountedServiceCode", "DiscountedUsageType", "DiscountedOperation", "PurchaseOption", "LeaseContractLength", 
+    "LeaseContractLengthUnit", "ServiceCode", "UsageType", "Operation", "Description", "Instance Family", 
+    "Location", "Location Type", "Granularity", "Product Family", "DiscountedRegionCode", "DiscountedInstanceType", 
+    "composite_key"
+    
+    """
+    # Add EC2SP rates
+    # Add EC2SP rates
     # Add EC2SP rates
     if not ec2sp_df.is_empty():
-        for lease, payment in [("1year", "No Upfront"), ("1year", "Partial Upfront"), ("1year", "All Upfront"),
-                                ("3year", "No Upfront"), ("3year", "Partial Upfront"), ("3year", "All Upfront")]:
-            col_name = f"ec2sp_{lease[0]}yr_{payment.lower().replace(' ', '_')}_rate"
+        for years, payment in [
+            ("1", "No Upfront"), ("1", "Partial Upfront"), ("1", "All Upfront"),
+            ("3", "No Upfront"), ("3", "Partial Upfront"), ("3", "All Upfront"),
+        ]:
+            col_name = f"ec2sp_{years}yr_{payment.lower().replace(' ', '_')}_rate"
+
             rate = ec2sp_df.filter(
-                (pl.col("LeaseContractLength") == lease) &
-                pl.col("Description").str.contains(payment)
+                (pl.col("LeaseContractLength") == years) &
+                (pl.col("PurchaseOption") == payment) &
+                (pl.col("Granularity") == "hourly")
             ).select([
                 "composite_key",
                 pl.col("DiscountedRate").cast(pl.Float64).alias(col_name)
             ])
+
             if not rate.is_empty():
                 result = result.join(rate, on="composite_key", how="left")
+
+
     
     return result
 
